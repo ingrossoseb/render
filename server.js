@@ -8,28 +8,44 @@ const app = express();
 const port = process.env.PORT || 3000;
 
 // Set up Go environment for WASM
-const WASM_EXEC_JS = path.join(__dirname, 'vidlink_script.js');
+const WASM_EXEC_JS = path.join(__dirname, 'wasm_exec.js');
 const WASM_FILE = path.join(__dirname, 'vidlink_fu.wasm');
 
 // Load Go polyfill
 require(WASM_EXEC_JS);
 
-let getAdvFunc = null;
+let wasmInitPromise = null;
 
 async function initWasm() {
-    if (getAdvFunc) return getAdvFunc;
+    if (wasmInitPromise) return wasmInitPromise;
 
-    await sodium.ready;
-    globalThis.sodium = sodium;
+    wasmInitPromise = (async () => {
+        await sodium.ready;
+        globalThis.sodium = sodium;
 
-    const go = new globalThis.Go();
-    const wasmBuffer = fs.readFileSync(WASM_FILE);
-    const result = await WebAssembly.instantiate(wasmBuffer, go.importObject);
-    go.run(result.instance);
+        const go = new globalThis.Dm();
+        const wasmBuffer = fs.readFileSync(WASM_FILE);
+        const result = await WebAssembly.instantiate(wasmBuffer, go.importObject);
+        
+        // Use go.run() but don't await it if it parks, 
+        // similar to how we handled the worker
+        go.run(result.instance);
 
-    // Get the global function registered by WASM
-    getAdvFunc = globalThis.getAdv;
-    return getAdvFunc;
+        // Poll for getAdv to be registered on globalThis
+        await new Promise((resolve, reject) => {
+            let attempts = 0;
+            const check = () => {
+                if (globalThis.getAdv) return resolve();
+                if (++attempts > 100) return reject(new Error("Timed out waiting for getAdv"));
+                setTimeout(check, 20);
+            };
+            check();
+        });
+
+        return globalThis.getAdv;
+    })();
+
+    return wasmInitPromise;
 }
 
 app.get('/extract', async (req, res) => {
